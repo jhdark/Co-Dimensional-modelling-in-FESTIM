@@ -1,4 +1,4 @@
-"""Application 3 results: short-circuit transport in a 2D Voronoi polycrystal.
+"""Voronoi polycrystal results for application 3.
 
 The face x = 0 is loaded at t = 0 and the flux leaving x = 1 is recorded, with fast
 grain boundaries (``D_GB``) and with boundaries no faster than the lattice (``D_REF``).
@@ -19,7 +19,7 @@ import matplotlib.tri as mtri
 import pandas as pd
 from common import *
 from matplotlib.collections import LineCollection
-from model import build, exit_flux
+from model_voronoi import build, exit_flux
 
 HERE = pathlib.Path(__file__).resolve().parent
 CASES = {
@@ -32,8 +32,11 @@ FINAL_TIME, T_SNAP = 0.6, 1e-3
 
 def stepsize(final_time):
     return F.Stepsize(
-        initial_value=1e-6, growth_factor=1.15, cutback_factor=0.5,
-        target_nb_iterations=4, max_stepsize=final_time / 40,
+        initial_value=1e-6,
+        growth_factor=1.15,
+        cutback_factor=0.5,
+        target_nb_iterations=4,
+        max_stepsize=final_time / 40,
     )
 
 
@@ -47,28 +50,40 @@ def run(dim, d_gb, final_time):
     return model, grains, network, species, sigma, info
 
 
-def cells(function):
-    V = function.function_space
-    tdim = V.mesh.topology.dim
-    n = V.mesh.topology.index_map(tdim).size_local
-    return V.tabulate_dof_coordinates(), np.array([V.dofmap.cell_dofs(i) for i in range(n)])
-
-
 def main():
     rows = []
     for dim in CASES:
         for label, d_gb in (("fast", D_GB), ("reference", D_REF)):
             model, *_, info = run(dim, d_gb, FINAL_TIME)
             t, lattice, boundary = exit_flux(model, info)
-            rows.append(pd.DataFrame({"dim": dim, "case": label, "t": t,
-                                      "lattice": lattice, "network": boundary}))
-            print(dim, label, "final flux", lattice[-1] + boundary[-1],
-                  "GB measure", info["gb_measure"], flush=True)
+            rows.append(
+                pd.DataFrame(
+                    {
+                        "dim": dim,
+                        "case": label,
+                        "t": t,
+                        "lattice": lattice,
+                        "network": boundary,
+                    }
+                )
+            )
+            print(
+                dim,
+                label,
+                "final flux",
+                lattice[-1] + boundary[-1],
+                "GB measure",
+                info["gb_measure"],
+                flush=True,
+            )
         # snapshot with fast boundaries
         model, grains, network, species, sigma, info = run(dim, D_GB, T_SNAP)
         x_n, c_n = cells(get(sigma, network))
-        snap = {"network_x": x_n, "network_cells": c_n,
-                "network_values": get(sigma, network).x.array / (K_T / K_D)}
+        snap = {
+            "network_x": x_n,
+            "network_cells": c_n,
+            "network_values": get(sigma, network).x.array / (K_T / K_D),
+        }
         if dim == 2:
             for spe, grain in zip(species, grains):
                 x_g, c_g = cells(get(spe, grain))
@@ -93,33 +108,49 @@ def plot():
     for g in range(1, n_grains + 1):
         x = s2[f"grain_{g}_x"]
         tri = mtri.Triangulation(x[:, 0], x[:, 1], s2[f"grain_{g}_cells"])
-        ax.tricontourf(tri, np.clip(s2[f"grain_{g}_values"], 0, 1), levels=levels, cmap=cmap)
+        ax.tricontourf(
+            tri, np.clip(s2[f"grain_{g}_values"], 0, 1), levels=levels, cmap=cmap
+        )
     segments = s2["network_x"][s2["network_cells"]][:, :, :2]
     values = s2["network_values"][s2["network_cells"]].mean(axis=1)
     ax.add_collection(LineCollection(segments, colors="white", lw=2.2))
-    ax.add_collection(LineCollection(segments, array=values, cmap=cmap, norm=norm, lw=1.3))
+    ax.add_collection(
+        LineCollection(segments, array=values, cmap=cmap, norm=norm, lw=1.3)
+    )
     ax.set_aspect("equal")
     ax.set_xlim(0, 1), ax.set_ylim(0, 1)
     ax.set_xticks([0, 0.5, 1]), ax.set_yticks([0, 0.5, 1])
     ax.set_xlabel(r"$x/L$"), ax.set_ylabel(r"$y/L$")
     ax.set_title("(a)", loc="left")
 
-    fig.colorbar(plt.cm.ScalarMappable(norm=norm, cmap=cmap), ax=ax, shrink=0.9,
-                 ticks=[0, 0.5, 1], label="Concentration / loaded-face value")
+    fig.colorbar(
+        plt.cm.ScalarMappable(norm=norm, cmap=cmap),
+        ax=ax,
+        shrink=0.9,
+        ticks=[0, 0.5, 1],
+        label="Concentration / loaded-face value",
+    )
 
     df = df[df.dim == 2]
-    for part, colour, label in (("network", PALETTE[2], "through the network"),
-                                ("lattice", PALETTE[0], "through the grains")):
+    for part, colour, label in (
+        ("network", PALETTE[2], "through the network"),
+        ("lattice", PALETTE[0], "through the grains"),
+    ):
         sub = df[df.case == "fast"]
         ax2.loglog(sub.t, sub[part], color=colour, label=label)
     sub = df[df.case == "reference"]
-    ax2.loglog(sub.t, sub.lattice + sub.network, color="grey", ls="--",
-               label=r"total, $D_\mathrm{gb} = D$")
+    ax2.loglog(
+        sub.t,
+        sub.lattice + sub.network,
+        color="grey",
+        ls="--",
+        label=r"total, $D_\mathrm{gb} = D$",
+    )
     ax2.set_xlim(1e-5, FINAL_TIME)
     ax2.set_ylim(1e-3, 1e2)
     ax2.set_xlabel(r"Time $tD/L^2$")
     ax2.set_ylabel(r"Exit flux $JL/(Dc_0)$")
-    ax2.legend(loc="lower left", bbox_to_anchor=(0.2, 0.02))
+    ax2.legend(loc="upper left")
     ax2.set_title("(b)", loc="left")
     fig.tight_layout()
     savefig(fig, __file__, "polycrystal")

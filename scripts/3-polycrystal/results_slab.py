@@ -1,0 +1,241 @@
+"""Parallel-slab results for the Harrison diffusion regimes.
+
+Writes the uptake sweep to ``diffusion_regimes.csv`` and the snapshots to
+``parallel_slab_fields.npz``. The full run plots both in ``parallel_slab_regimes.pdf``.
+Use ``--slabs`` to run the sweep alone or ``--slab-fields`` to run the snapshots alone.
+Use ``--plot`` to redraw the combined figure from saved data.
+"""
+
+import pathlib
+import sys
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
+
+import pandas as pd
+from common import *
+from matplotlib.collections import LineCollection
+from matplotlib.lines import Line2D
+from model_slab import (
+    D_LATTICE,
+    DELTA,
+    DIFFUSIVITY_RATIO,
+    REGIME_LIMITS,
+    SPACING,
+    SWEEP_LENGTHS,
+    analytical_uptake,
+    build,
+    simulate_uptake,
+)
+
+HERE = pathlib.Path(__file__).resolve().parent
+SLAB_RESULTS = "diffusion_regimes"
+SLAB_FIELDS = "parallel_slab_fields"
+COMBINED_RESULTS = "parallel_slab_regimes"
+# Lattice diffusion length at each snapshot time.
+SLAB_FIELD_CASES = {
+    "A": 4 * SPACING,
+    "B": 10 * DELTA,
+    "C": 0.025 * DELTA,
+}
+
+
+def run_slabs():
+    rows = []
+    for length in SWEEP_LENGTHS:
+        resolved = simulate_uptake(length, DIFFUSIVITY_RATIO, resolved=True)
+        codim = simulate_uptake(length, DIFFUSIVITY_RATIO, resolved=False)
+        rows.append(
+            {
+                "length_m": length,
+                "time_s": length**2 / D_LATTICE,
+                "uptake_resolved": resolved,
+                "uptake_codim": codim,
+            }
+        )
+        print(
+            f"ell/delta={length / DELTA:.4g}, normalized uptake "
+            f"{resolved:.4g} resolved, {codim:.4g} codim",
+            flush=True,
+        )
+    pd.DataFrame(rows).to_csv(HERE / f"{SLAB_RESULTS}.csv", index=False)
+
+
+def draw_slabs(ax):
+    """Plot the diffusivity inferred by matching uptake to a homogeneous half-space."""
+    path = HERE / f"{SLAB_RESULTS}.csv"
+    if not path.is_file():
+        raise SystemExit(
+            f"Missing {path.name}. Run results_slab.py --slabs to generate it."
+        )
+    df = pd.read_csv(path)
+    if not {"length_m", "uptake_codim"} <= set(df.columns):
+        raise SystemExit(
+            f"Run results_slab.py --slabs to regenerate {path.name} for the time sweep."
+        )
+    df = df.sort_values("length_m")
+    # At fixed time and surface concentration, half-space uptake scales as sqrt(D).
+
+    for shorter, longer in (("C", "B"), ("B", "A")):
+        start = REGIME_LIMITS[shorter][1] / SPACING
+        stop = REGIME_LIMITS[longer][0] / SPACING
+        ax.axvspan(start, stop, color="0.94", zorder=0)
+        ax.text(
+            np.sqrt(start * stop),
+            0.06,
+            longer + shorter,
+            transform=ax.get_xaxis_transform(),
+            ha="center",
+            color="0.35",
+        )
+
+    references = (
+        ("C", PALETTE[2], r"Type C, $\ell\lesssim 0.1\delta$"),
+        ("B", PALETTE[1], r"Type B, $5\delta\lesssim\ell\lesssim 0.33\Delta$"),
+        ("A", PALETTE[0], r"Type A, $\ell\gtrsim 2.5\Delta$"),
+    )
+    for regime, colour, label in references:
+        lower, upper = REGIME_LIMITS[regime]
+        lengths = np.geomspace(
+            max(lower, df.length_m.min()), min(upper, df.length_m.max()), 80
+        )
+        uptake = np.array(
+            [analytical_uptake(regime, length, DIFFUSIVITY_RATIO) for length in lengths]
+        )
+        ax.loglog(
+            lengths / SPACING,
+            uptake**2,
+            color=colour,
+            label=label,
+        )
+
+    ax.plot(
+        df.length_m / SPACING,
+        df.uptake_codim**2,
+        linestyle="none",
+        marker="o",
+        color="0.15",
+        ms=2.7,
+        mfc="none",
+        mew=0.85,
+        label="Co-dimensional",
+    )
+    scale = SPACING / DELTA
+    top = ax.secondary_xaxis(
+        "top", functions=(lambda value: value * scale, lambda value: value / scale)
+    )
+    top.set_xlabel(r"$\ell/\delta$")
+    ax.set_xlabel(r"$\ell/\Delta=\sqrt{D_\mathrm{L}t}/\Delta$")
+    ax.set_ylabel(r"Effective diffusivity $D_\mathrm{eff}/D_\mathrm{L}$")
+    ticks = [2, 3, 4, 6, 10]
+    ax.set_yticks(ticks, labels=ticks)
+    ax.tick_params(axis="y", which="minor", labelleft=False)
+    coefficient, exponent = f"{DIFFUSIVITY_RATIO:e}".split("e")
+    coefficient = float(coefficient)
+    power = rf"10^{{{int(exponent)}}}"
+    ratio = power if coefficient == 1 else rf"{coefficient:g}\times {power}"
+    ratio_label = rf"$D_\mathrm{{gb}}/D_\mathrm{{L}}={ratio}$"
+    ratio_heading = Line2D([], [], linestyle="none", label=ratio_label)
+    handles, _ = ax.get_legend_handles_labels()
+    ax.legend(handles=[ratio_heading, *handles], loc="upper left")
+
+
+def run_slab_fields():
+    snapshots = {}
+    for regime, length in SLAB_FIELD_CASES.items():
+        model = build(length, DIFFUSIVITY_RATIO, resolved=False)
+        model.initialise()
+        model.run()
+        bulk, boundary = model.exports
+        concentration = get(bulk.field, bulk.volume)
+        coords, triangles = cells(concentration)
+        boundary_coords, inventory = sorted_line(get(boundary.field, boundary.volume))
+        snapshots[f"{regime}_depth"] = length * coords[:, 0]
+        snapshots[f"{regime}_offset"] = (length * coords[:, 1] + DELTA / 2) / SPACING
+        snapshots[f"{regime}_triangles"] = triangles
+        snapshots[f"{regime}_bulk"] = concentration.x.array.copy()
+        snapshots[f"{regime}_boundary_depth"] = length * boundary_coords[:, 0]
+        snapshots[f"{regime}_boundary"] = inventory / (DELTA / (2 * length))
+    np.savez_compressed(HERE / f"{SLAB_FIELDS}.npz", **snapshots)
+
+
+def draw_slab_fields(fig):
+    """Show the simulated co-dimensional half-cell at each observation time."""
+    path = HERE / f"{SLAB_FIELDS}.npz"
+    if not path.is_file():
+        raise SystemExit(
+            f"Missing {path.name}. Run results_slab.py --slab-fields to generate it."
+        )
+
+    levels = np.linspace(0, 1, 11)
+    norm = plt.Normalize(0, 1)
+    half_grain = (SPACING - DELTA) / 2
+    axes = fig.subplots(3, 1, sharex=True, sharey=True)
+    with np.load(path) as snapshots:
+        for panel, (regime, length), ax in zip("abc", SLAB_FIELD_CASES.items(), axes):
+            depth = snapshots[f"{regime}_depth"] / length
+            # Saved offsets include the half-slab width used to mirror the old panels.
+            transverse = SPACING * snapshots[f"{regime}_offset"] - DELTA / 2
+            triangles = snapshots[f"{regime}_triangles"]
+            bulk = np.clip(snapshots[f"{regime}_bulk"], 0, 1)
+            boundary_depth = snapshots[f"{regime}_boundary_depth"] / length
+            boundary_values = np.clip(snapshots[f"{regime}_boundary"], 0, 1)
+            ax.tricontourf(
+                depth, transverse, triangles, bulk, levels=levels, cmap=cmap, norm=norm
+            )
+            points = np.column_stack((boundary_depth, np.zeros_like(boundary_depth)))
+            segments = np.stack((points[:-1], points[1:]), axis=1)
+            ax.add_collection(
+                LineCollection(
+                    segments,
+                    array=(boundary_values[:-1] + boundary_values[1:]) / 2,
+                    cmap=cmap,
+                    norm=norm,
+                    lw=2,
+                    clip_on=False,
+                )
+            )
+            ax.spines["bottom"].set_visible(False)
+            ax.set_title(f"({panel}) Type {regime}", loc="left")
+
+    # Each snapshot spans the same depth in units of its lattice diffusion length.
+    ax = axes[-1]
+    ax.set_xscale("symlog", linthresh=1)
+    ax.set_xlim(0, depth.max())
+    ax.set_xticks([0, 1, 10, 100, 500], labels=["0", "1", "10", "100", "500"])
+    ax.set_ylim(0, half_grain)
+    ax.set_yticks([0, half_grain], labels=["0", r"$(\Delta-\delta)/2$"])
+    ax.set_xlabel(r"Depth $x/\ell$")
+    fig.supylabel(r"Transverse position $y$")
+    fig.colorbar(
+        plt.cm.ScalarMappable(norm=norm, cmap=cmap),
+        ax=axes,
+        location="right",
+        fraction=0.045,
+        pad=0.04,
+        ticks=[0, 0.5, 1],
+        label="Concentration / loaded-face value",
+    )
+
+
+def plot_combined_slabs():
+    fig = plt.figure(figsize=(COL2, 2.65), layout="constrained")
+    fig.get_layout_engine().set(w_pad=0.1)
+    fields, regimes = fig.subfigures(1, 2, wspace=0.04, width_ratios=(1, 1.08))
+    draw_slab_fields(fields)
+    ax = regimes.subplots()
+    draw_slabs(ax)
+    ax.set_title("(d)", loc="left")
+    savefig(fig, __file__, COMBINED_RESULTS)
+
+
+if __name__ == "__main__":
+    if "--plot" in sys.argv:
+        plot_combined_slabs()
+    elif "--slab-fields" in sys.argv:
+        run_slab_fields()
+    elif "--slabs" in sys.argv:
+        run_slabs()
+    else:
+        run_slabs()
+        run_slab_fields()
+        plot_combined_slabs()
